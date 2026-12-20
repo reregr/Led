@@ -1,0 +1,476 @@
+name: APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'LEDEOF0'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "LedPaint"
+          include(":app")
+          LEDEOF0
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'LEDEOF1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          LEDEOF1
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'LEDEOF2'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          LEDEOF2
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'LEDEOF3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.ledpaint"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.ledpaint"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          LEDEOF3
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'LEDEOF4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+              <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+              <application
+                  android:label="Led Boya"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          LEDEOF4
+          mkdir -p $(dirname app/src/main/java/com/ledpaint/BleClient.kt)
+          cat > app/src/main/java/com/ledpaint/BleClient.kt <<'LEDEOF5'
+          package com.ledpaint
+
+          import android.annotation.SuppressLint
+          import android.bluetooth.*
+          import android.bluetooth.le.ScanCallback
+          import android.bluetooth.le.ScanResult
+          import android.content.Context
+          import android.os.Handler
+          import android.os.Looper
+
+          @Suppress("DEPRECATION")
+          @SuppressLint("MissingPermission")
+          class BleClient(
+              private val ctx: Context,
+              private val log: (String) -> Unit,
+              private val onState: (String) -> Unit
+          ) {
+              private val main = Handler(Looper.getMainLooper())
+              private val adapter: BluetoothAdapter? =
+                  (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+              private var gatt: BluetoothGatt? = null
+              private var writeChar: BluetoothGattCharacteristic? = null
+              private val queue = ArrayDeque<ByteArray>()
+              private var pumping = false
+
+              val connected: Boolean get() = writeChar != null
+
+              fun scan(seconds: Long, done: (List<Triple<BluetoothDevice, Int, String>>) -> Unit) {
+                  val sc = adapter?.bluetoothLeScanner
+                  if (sc == null) { log("Bluetooth kapalı veya yok"); done(emptyList()); return }
+                  val found = LinkedHashMap<String, Triple<BluetoothDevice, Int, String>>()
+                  val cb = object : ScanCallback() {
+                      override fun onScanResult(type: Int, r: ScanResult) {
+                          found[r.device.address] =
+                              Triple(r.device, r.rssi, r.device.name ?: r.scanRecord?.deviceName ?: "?")
+                      }
+                  }
+                  sc.startScan(cb)
+                  main.postDelayed({
+                      sc.stopScan(cb)
+                      done(found.values.sortedByDescending { it.second })
+                  }, seconds * 1000)
+              }
+
+              fun connect(d: BluetoothDevice) {
+                  close()
+                  onState("Bağlanıyor…")
+                  gatt = d.connectGatt(ctx, false, object : BluetoothGattCallback() {
+                      override fun onConnectionStateChange(g: BluetoothGatt, s: Int, ns: Int) {
+                          if (ns == BluetoothProfile.STATE_CONNECTED) {
+                              g.discoverServices()
+                          } else {
+                              writeChar = null
+                              main.post { onState("Bağlı değil") }
+                          }
+                      }
+
+                      override fun onServicesDiscovered(g: BluetoothGatt, s: Int) {
+                          var pick: BluetoothGattCharacteristic? = null
+                          val sb = StringBuilder("Servisler:\n")
+                          for (svc in g.services) {
+                              sb.append("S ${svc.uuid}\n")
+                              for (c in svc.characteristics) {
+                                  sb.append("  C ${c.uuid} props=${c.properties}\n")
+                                  val w = c.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or
+                                          BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+                                  if (w) {
+                                      if (c.uuid.toString().startsWith("0000fff3")) pick = c
+                                      else if (pick == null) pick = c
+                                  }
+                              }
+                          }
+                          writeChar = pick
+                          main.post {
+                              log(sb.toString())
+                              onState(if (pick != null) "Bağlı ✓ (${pick.uuid.toString().substring(4, 8)})" else "Yazılabilir kanal yok")
+                          }
+                      }
+                  })
+              }
+
+              fun send(b: ByteArray) {
+                  main.post { queue.addLast(b); if (!pumping) pump() }
+              }
+
+              private fun pump() {
+                  val c = writeChar
+                  val g = gatt
+                  val next = queue.removeFirstOrNull()
+                  if (next == null || c == null || g == null) { pumping = false; return }
+                  pumping = true
+                  c.writeType = if (c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0)
+                      BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                  c.value = next
+                  g.writeCharacteristic(c)
+                  main.postDelayed({ pump() }, 30)
+              }
+
+              fun close() {
+                  queue.clear()
+                  pumping = false
+                  writeChar = null
+                  gatt?.close()
+                  gatt = null
+              }
+          }
+          LEDEOF5
+          mkdir -p $(dirname app/src/main/java/com/ledpaint/StripView.kt)
+          cat > app/src/main/java/com/ledpaint/StripView.kt <<'LEDEOF6'
+          package com.ledpaint
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.view.MotionEvent
+          import android.view.View
+
+          class StripView(c: Context) : View(c) {
+              var colors = IntArray(100) { Color.BLACK }
+              var brush = Color.RED
+              private val cols = 10
+              private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = 0xFF555B6E.toInt(); strokeWidth = 3f }
+              private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF9AA0B5.toInt(); textAlign = Paint.Align.CENTER }
+
+              fun setCount(n: Int) {
+                  colors = IntArray(n.coerceIn(1, 1000)) { Color.BLACK }
+                  requestLayout(); invalidate()
+              }
+
+              override fun onMeasure(w: Int, h: Int) {
+                  val width = MeasureSpec.getSize(w)
+                  val cell = width / cols
+                  val rows = (colors.size + cols - 1) / cols
+                  setMeasuredDimension(width, cell * rows + 4)
+              }
+
+              override fun onDraw(cv: Canvas) {
+                  val cell = width / cols.toFloat()
+                  txt.textSize = cell * 0.22f
+                  for (i in colors.indices) {
+                      val row = i / cols
+                      var col = i % cols
+                      if (row % 2 == 1) col = cols - 1 - col
+                      val cx = col * cell + cell / 2
+                      val cy = row * cell + cell / 2
+                      fill.color = colors[i]
+                      cv.drawCircle(cx, cy, cell * 0.38f, fill)
+                      cv.drawCircle(cx, cy, cell * 0.38f, ring)
+                      if (colors[i] == Color.BLACK) cv.drawText("${i + 1}", cx, cy + txt.textSize / 3, txt)
+                  }
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (e.action == MotionEvent.ACTION_DOWN) parent.requestDisallowInterceptTouchEvent(true)
+                  if (e.action == MotionEvent.ACTION_DOWN || e.action == MotionEvent.ACTION_MOVE) {
+                      val i = indexAt(e.x, e.y)
+                      if (i in colors.indices) { colors[i] = brush; invalidate() }
+                  }
+                  return true
+              }
+
+              private fun indexAt(x: Float, y: Float): Int {
+                  val cell = width / cols
+                  val row = (y / cell).toInt()
+                  var col = (x / cell).toInt()
+                  if (col !in 0 until cols) return -1
+                  if (row % 2 == 1) col = cols - 1 - col
+                  return row * cols + col
+              }
+          }
+          LEDEOF6
+          mkdir -p $(dirname app/src/main/java/com/ledpaint/MainActivity.kt)
+          cat > app/src/main/java/com/ledpaint/MainActivity.kt <<'LEDEOF7'
+          package com.ledpaint
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.View
+          import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+          import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private lateinit var ble: BleClient
+              private lateinit var strip: StripView
+              private lateinit var status: TextView
+              private lateinit var logv: TextView
+              private lateinit var prefs: SharedPreferences
+              private lateinit var tpl: EditText
+              private lateinit var commit: EditText
+              private lateinit var countE: EditText
+              private lateinit var fromE: EditText
+              private lateinit var toE: EditText
+              private lateinit var raw: EditText
+              private var pixelMode = false
+              private val bg = 0xFF12141C.toInt()
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun tv(t: String, size: Float = 14f, c: Int = Color.WHITE) =
+                  TextView(this).apply { text = t; textSize = size; setTextColor(c) }
+
+              private fun btn(t: String, f: () -> Unit) = Button(this).apply {
+                  text = t; isAllCaps = false; setTextColor(Color.WHITE)
+                  background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0xFF2B3050.toInt()) }
+                  setOnClickListener { f() }
+              }
+
+              private fun edit(h: String, v: String, num: Boolean = false) = EditText(this).apply {
+                  hint = h; setText(v); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+                  if (num) inputType = InputType.TYPE_CLASS_NUMBER
+              }
+
+              private fun row(vararg v: View) = LinearLayout(this).apply {
+                  orientation = LinearLayout.HORIZONTAL
+                  v.forEach { addView(it, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }) }
+              }
+
+              private fun log(s: String) {
+                  logv.text = (s + "\n" + logv.text).take(4000)
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  prefs = getSharedPreferences("p", Context.MODE_PRIVATE)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(24), dp(14), dp(24)) }
+                  val sv = ScrollView(this).apply { setBackgroundColor(bg); addView(root) }
+                  setContentView(sv)
+
+                  status = tv("Bağlı değil", 13f, 0xFF9AA0B5.toInt())
+                  logv = tv("", 11f, 0xFF7E86A0.toInt())
+                  ble = BleClient(this, { log(it) }, { status.text = it })
+
+                  root.addView(tv("Led Boya", 26f))
+                  root.addView(status)
+                  root.addView(row(btn("Led'e bağlan") { connectFlow() }, btn("Gönder") { sendAll() }))
+
+                  strip = StripView(this)
+                  strip.setCount(prefs.getInt("n", 100))
+                  root.addView(strip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+
+                  countE = edit("Led sayısı", prefs.getInt("n", 100).toString(), true)
+                  root.addView(row(tv("Led sayısı"), countE, btn("Uygula") {
+                      val n = countE.text.toString().toIntOrNull() ?: 100
+                      prefs.edit().putInt("n", n).apply(); strip.setCount(n)
+                  }))
+
+                  root.addView(tv("Fırça rengi (ledlere dokun/sürükle)", 13f, 0xFF9AA0B5.toInt()))
+                  val sw = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  listOf(Color.RED, 0xFFFFC800.toInt(), Color.GREEN, Color.CYAN, Color.BLUE, Color.MAGENTA, Color.WHITE, Color.BLACK).forEach { col ->
+                      sw.addView(View(this).apply {
+                          background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(col); setStroke(2, 0xFF555B6E.toInt()) }
+                          setOnClickListener { strip.brush = col }
+                      }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { setMargins(dp(3), dp(4), dp(3), dp(4)) })
+                  }
+                  root.addView(sw)
+                  root.addView(SeekBar(this).apply {
+                      max = 360
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                              strip.brush = Color.HSVToColor(floatArrayOf(p.toFloat(), 1f, 1f))
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                  })
+
+                  fromE = edit("Başlangıç", "1", true); toE = edit("Bitiş", "50", true)
+                  root.addView(row(fromE, toE, btn("Aralığı boya") {
+                      val n = strip.colors.size
+                      val a = ((fromE.text.toString().toIntOrNull() ?: 1) - 1).coerceIn(0, n - 1)
+                      val z = ((toE.text.toString().toIntOrNull() ?: n) - 1).coerceIn(0, n - 1)
+                      for (i in minOf(a, z)..maxOf(a, z)) strip.colors[i] = strip.brush
+                      strip.invalidate()
+                  }))
+                  root.addView(row(
+                      btn("50/50 sarı-kırmızı") {
+                          val n = strip.colors.size
+                          for (i in 0 until n) strip.colors[i] = if (i < n / 2) 0xFFFFC800.toInt() else Color.RED
+                          strip.invalidate()
+                      },
+                      btn("Gökkuşağı") {
+                          val n = strip.colors.size
+                          for (i in 0 until n) strip.colors[i] = Color.HSVToColor(floatArrayOf(i * 360f / n, 1f, 1f))
+                          strip.invalidate()
+                      }
+                  ))
+                  root.addView(row(
+                      btn("Hepsini boya") { strip.colors.fill(strip.brush); strip.invalidate() },
+                      btn("Temizle") { strip.colors.fill(Color.BLACK); strip.invalidate() }
+                  ))
+
+                  root.addView(tv("Gönderme modu", 13f, 0xFF9AA0B5.toInt()))
+                  val modeBtn = btn("Tek renk (ELK/MELK)") {}
+                  modeBtn.setOnClickListener {
+                      pixelMode = !pixelMode
+                      modeBtn.text = if (pixelMode) "Piksel şablonu" else "Tek renk (ELK/MELK)"
+                  }
+                  root.addView(modeBtn)
+                  tpl = edit("Piksel şablonu, örn: AA BB {I} {R} {G} {B}", prefs.getString("tpl", "") ?: "")
+                  commit = edit("Sonda gönderilecek komut (isteğe bağlı)", prefs.getString("commit", "") ?: "")
+                  root.addView(tpl); root.addView(commit)
+                  root.addView(tv("{I}=led no, {R}{G}{B}=renk, {N}=led sayısı (hex bayt olarak)", 11f, 0xFF7E86A0.toInt()))
+
+                  raw = edit("Ham hex gönder: 7E 07 05 03 FF 00 00 10 EF", "")
+                  root.addView(row(raw, btn("Yolla") {
+                      val bytes = parseHex(raw.text.toString())
+                      if (bytes == null || !ble.connected) log("Hex hatalı veya bağlı değil") else ble.send(bytes)
+                  }))
+                  root.addView(btn("Logu kopyala") {
+                      (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                          .setPrimaryClip(ClipData.newPlainText("log", logv.text))
+                      Toast.makeText(this, "Kopyalandı", Toast.LENGTH_SHORT).show()
+                  })
+                  root.addView(logv)
+              }
+
+              private fun parseHex(s: String): ByteArray? {
+                  val h = s.filter { it.isDigit() || it.uppercaseChar() in 'A'..'F' }
+                  if (h.isEmpty() || h.length % 2 != 0) return null
+                  return ByteArray(h.length / 2) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+              }
+
+              private fun fmt(t: String, i: Int, n: Int, c: Int) = t.uppercase()
+                  .replace("{I}", "%02X".format(i and 0xFF)).replace("{N}", "%02X".format(n and 0xFF))
+                  .replace("{R}", "%02X".format(Color.red(c))).replace("{G}", "%02X".format(Color.green(c)))
+                  .replace("{B}", "%02X".format(Color.blue(c)))
+
+              private fun sendAll() {
+                  if (!ble.connected) { Toast.makeText(this, "Önce bağlan", Toast.LENGTH_SHORT).show(); return }
+                  if (!pixelMode) {
+                      val c = strip.colors[0]
+                      ble.send(byteArrayOf(0x7E, 0x07, 0x05, 0x03, Color.red(c).toByte(), Color.green(c).toByte(), Color.blue(c).toByte(), 0x10, 0xEF.toByte()))
+                      log("Tek renk gönderildi (ilk ledin rengi)")
+                      return
+                  }
+                  val t = tpl.text.toString()
+                  prefs.edit().putString("tpl", t).putString("commit", commit.text.toString()).apply()
+                  if (t.isBlank()) { log("Piksel şablonu boş"); return }
+                  val n = strip.colors.size
+                  for (i in 0 until n) parseHex(fmt(t, i, n, strip.colors[i]))?.let { ble.send(it) }
+                  parseHex(commit.text.toString())?.let { ble.send(it) }
+                  log("$n led için komut gönderildi")
+              }
+
+              private fun connectFlow() {
+                  val need = if (Build.VERSION.SDK_INT >= 31)
+                      arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+                  else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                  if (need.any { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }) {
+                      requestPermissions(need, 1); return
+                  }
+                  status.text = "Taranıyor (8 sn)…"
+                  ble.scan(8) { list ->
+                      status.text = "Bağlı değil"
+                      if (list.isEmpty()) { log("Cihaz bulunamadı"); return@scan }
+                      val names = list.map { "${it.third}  (${it.second} dBm)\n${it.first.address}" }.toTypedArray()
+                      AlertDialog.Builder(this).setTitle("Led'i seç")
+                          .setItems(names) { _, i -> ble.connect(list[i].first) }.show()
+                  }
+              }
+
+              override fun onRequestPermissionsResult(r: Int, p: Array<out String>, g: IntArray) {
+                  if (g.isNotEmpty() && g.all { it == 0 }) connectFlow()
+              }
+
+              override fun onDestroy() { ble.close(); super.onDestroy() }
+          }
+          LEDEOF7
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LedPaint-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
